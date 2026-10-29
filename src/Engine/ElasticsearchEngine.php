@@ -5,6 +5,8 @@ namespace Baijunyao\LaravelScoutElasticsearch\Engine;
 use Laravel\Scout\Builder;
 use Laravel\Scout\Engines\Engine;
 use Illuminate\Database\Eloquent\Collection;
+use Illuminate\Support\LazyCollection;
+use InvalidArgumentException;
 use Baijunyao\LaravelScoutElasticsearch\ElasticsearchClientTrait;
 
 class ElasticsearchEngine extends Engine
@@ -192,13 +194,46 @@ class ElasticsearchEngine extends Engine
      */
     protected function filters(Builder $builder)
     {
-        return collect($builder->wheres)->map(function ($value, $key) {
+        $filters = collect($builder->wheres)->map(function ($value, $key) {
+            // Scout 11 stores each where as a field/operator/value tuple.
+            if (is_int($key) && is_array($value) && isset($value['field'], $value['operator'])) {
+                $field = $value['field'];
+                $operator = $value['operator'];
+                $value = $value['value'];
+
+                if ($operator === '=') {
+                    return ['match_phrase' => [$field => $value]];
+                }
+
+                if (in_array($operator, ['!=', '<>'], true)) {
+                    return ['bool' => ['must_not' => [['match_phrase' => [$field => $value]]]]];
+                }
+
+                $ranges = ['>' => 'gt', '>=' => 'gte', '<' => 'lt', '<=' => 'lte'];
+
+                if (isset($ranges[$operator])) {
+                    return ['range' => [$field => [$ranges[$operator] => $value]]];
+                }
+
+                throw new InvalidArgumentException('Unsupported Elasticsearch where operator: '.$operator);
+            }
+
             if (is_array($value)) {
                 return ['terms' => [$key => $value]];
             }
 
             return ['match_phrase' => [$key => $value]];
         })->values()->all();
+
+        foreach ($builder->whereIns ?? [] as $field => $values) {
+            $filters[] = ['terms' => [$field => $values]];
+        }
+
+        foreach ($builder->whereNotIns ?? [] as $field => $values) {
+            $filters[] = ['bool' => ['must_not' => [['terms' => [$field => $values]]]]];
+        }
+
+        return $filters;
     }
 
     /**
@@ -247,6 +282,36 @@ class ElasticsearchEngine extends Engine
     public function getTotalCount($results)
     {
         return $results['hits']['total'];
+    }
+
+    /**
+     * Defer model hydration until the search cursor is iterated.
+     *
+     * @return LazyCollection
+     */
+    public function lazyMap(Builder $builder, $results, $model)
+    {
+        return new LazyCollection(function () use ($builder, $results, $model) {
+            yield from $this->map($builder, $results, $model);
+        });
+    }
+
+    public function createIndex($name, array $options = [])
+    {
+        $params = ['index' => config('scout.elasticsearch.prefix').$name];
+
+        if ($options !== []) {
+            $params['body'] = $options;
+        }
+
+        return $this->elastic->indices()->create($params);
+    }
+
+    public function deleteIndex($name)
+    {
+        return $this->elastic->indices()->delete([
+            'index' => config('scout.elasticsearch.prefix').$name,
+        ]);
     }
 
     public function flush($model)
